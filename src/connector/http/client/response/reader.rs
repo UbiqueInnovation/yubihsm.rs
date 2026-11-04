@@ -1,165 +1,185 @@
-//! Read HTTP responses from an `io::Read`
-
-#![allow(clippy::manual_strip)]
+//! Read HTTP responses from an `io::Read`.
 
 use super::Body;
-use crate::connector::http::client::Error;
-use std::{io::Read, str, vec::Vec};
+use crate::connector::http::{client::Error, HttpResponse};
+use std::{io::Read, str};
 
-const TRANSFER_ENCODING_HEADER: &str = "Transfer-Encoding: ";
-const HEADER_DELIMITER: &[u8] = b"\r\n\r\n";
-const HTTP_SUCCESS_STATUS: &str = "HTTP/1.1 200 OK";
-const CONTENT_LENGTH_HEADER: &str = "Content-Length: ";
-
-/// Maximum response size we can parse.
-// TODO: we shouldn't have a max, or at least one this small
 const MAX_RESPONSE_SIZE: usize = 65536;
 
-/// Read HTTP responses from the server
+/// Read HTTP responses from the server.
 pub struct Reader {
-    /// Internal buffer
     buffer: Vec<u8>,
-
-    /// Position within the response
-    pos: usize,
-
-    /// Offset into the body we've ready so far
     body_offset: Option<usize>,
-
-    /// Total length of the response content
-    content_length: usize,
 }
 
 impl Reader {
-    /// Create a new `response::Reader` that consumes a response body from a socket
-    #[allow(clippy::new_ret_no_self)]
-    pub(crate) fn new(readable: &mut dyn Read) -> Result<Self, Error> {
-        // TODO: better buffering
-        let mut buffer = Self {
-            buffer: vec![0u8; MAX_RESPONSE_SIZE],
-            pos: 0,
+    /// Consume a response, retaining bounded diagnostics even when parsing fails.
+    pub(crate) fn new(
+        readable: &mut dyn Read,
+        snapshot: &mut HttpResponse,
+        on_failure: impl FnMut(std::time::Duration),
+    ) -> Result<Self, Error> {
+        *snapshot = HttpResponse::default();
+        let mut reader = Self {
+            buffer: Vec::new(),
             body_offset: None,
-            content_length: 0,
         };
-
-        buffer.read_headers(readable)?;
-        buffer.read_body(readable)?;
-
-        Ok(buffer)
+        let result = reader.read(readable, snapshot, on_failure);
+        if let Some(offset) = reader.body_offset {
+            let body = &reader.buffer[offset..];
+            snapshot.body = body[..body.len().min(4096)].to_vec();
+            snapshot.truncated |= body.len() > 4096;
+        }
+        result.map(|_| reader)
     }
 
-    /// Convert this `response::Reader` into a `response::Body`
     pub(crate) fn into_body(self) -> Body {
-        let body_offset = self
-            .body_offset
-            .expect("we should've already read the body");
-
-        Body(Vec::from(&self.buffer[body_offset..self.pos]))
+        Body(self.buffer[self.body_offset.expect("headers parsed")..].to_vec())
     }
 
-    /// Fill the internal buffer with data from the socket
-    fn fill_buffer(&mut self, readable: &mut dyn Read) -> Result<usize, Error> {
-        let nbytes = readable.read(self.buffer.as_mut())?;
-        self.pos += nbytes;
-
-        // See: https://doc.rust-lang.org/src/std/io/mod.rs.html#571
-        // On Linux, read method will call the recv syscall for a TcpStream,
-        // where returning zero indicates the connection was shut down correctly
-        if nbytes == 0 {
-            fail!(
-                ResponseError,
-                "read {} bytes, the remote connection was likely shutdown",
-                nbytes
-            );
+    fn fill(&mut self, readable: &mut dyn Read, limit: usize) -> Result<(), Error> {
+        let mut chunk = [0u8; 4096];
+        let remaining = limit.saturating_sub(self.buffer.len()).min(chunk.len());
+        if remaining == 0 {
+            fail!(ResponseError, "response exceeds buffer limit");
         }
-
-        Ok(nbytes)
+        let count = readable.read(&mut chunk[..remaining])?;
+        if count == 0 {
+            fail!(ResponseError, "connection closed before complete response");
+        }
+        self.buffer.extend_from_slice(&chunk[..count]);
+        Ok(())
     }
 
-    /// Read the response headers
-    fn read_headers(&mut self, readable: &mut dyn Read) -> Result<(), Error> {
-        assert!(self.body_offset.is_none(), "already read headers!");
-
+    fn read(
+        &mut self,
+        readable: &mut dyn Read,
+        snapshot: &mut HttpResponse,
+        mut on_failure: impl FnMut(std::time::Duration),
+    ) -> Result<(), Error> {
         loop {
-            self.fill_buffer(readable)?;
-
-            // Scan for the header delimiter
-            // TODO: real parser
-            let mut offset = 0;
-            while self.buffer[offset..].len() > HEADER_DELIMITER.len() {
-                if self.buffer[offset..].starts_with(HEADER_DELIMITER) {
-                    self.body_offset = Some(offset + HEADER_DELIMITER.len());
-                    break;
-                } else {
-                    offset += 1;
-                }
-            }
-
-            if self.body_offset.is_some() {
+            self.fill(readable, MAX_RESPONSE_SIZE)?;
+            if let Some(offset) = self
+                .buffer
+                .windows(4)
+                .position(|bytes| bytes == b"\r\n\r\n")
+            {
+                self.body_offset = Some(offset + 4);
                 break;
-            } else if self.pos + 1 >= MAX_RESPONSE_SIZE {
-                fail!(
-                    ResponseError,
-                    "exceeded {}-byte response limit reading headers",
-                    MAX_RESPONSE_SIZE
-                );
+            }
+            if self.buffer.len() >= MAX_RESPONSE_SIZE {
+                fail!(ResponseError, "response headers exceed buffer limit");
             }
         }
-
-        self.parse_headers()
-    }
-
-    /// Parse the response headers
-    fn parse_headers(&mut self) -> Result<(), Error> {
-        let body_offset = self.body_offset.unwrap();
-        let header_str = str::from_utf8(&self.buffer[..body_offset])?;
-        let mut header_iter = header_str.split("\r\n");
-
-        match header_iter.next() {
-            Some(HTTP_SUCCESS_STATUS) => (),
-            Some(status) => fail!(
-                ResponseError,
-                "unexpected HTTP response status: \"{}\"",
-                status
-            ),
-            None => fail!(ResponseError, "HTTP response status line missing!"),
+        let offset = self.body_offset.unwrap();
+        let headers = str::from_utf8(&self.buffer[..offset])?;
+        let mut lines = headers.split("\r\n");
+        let status_line = lines.next().unwrap_or_default();
+        snapshot.status = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok());
+        let success = status_line == "HTTP/1.1 200 OK";
+        let mut content_length = 0;
+        let mut has_content_length = false;
+        let mut unsupported_encoding = false;
+        let mut header_bytes = 0;
+        for line in lines.filter(|line| !line.is_empty()) {
+            let (name, value) = match line.split_once(':') {
+                Some((name, value)) => (name.trim(), value.trim()),
+                None => continue,
+            };
+            header_bytes += name.len() + value.len();
+            if header_bytes <= 8192 {
+                snapshot.headers.push((name.to_string(), value.to_string()));
+            }
+            if name.eq_ignore_ascii_case("content-length") {
+                has_content_length = true;
+                content_length = value.parse()?;
+            }
+            if name.eq_ignore_ascii_case("transfer-encoding") {
+                unsupported_encoding = true;
+            }
         }
-
-        for header in header_iter {
-            if header.starts_with(CONTENT_LENGTH_HEADER) {
-                let content_length: usize = header[CONTENT_LENGTH_HEADER.len()..].parse()?;
-
-                if MAX_RESPONSE_SIZE - body_offset < content_length {
-                    fail!(
-                        ResponseError,
-                        "response body length too large for buffer ({} bytes)",
-                        content_length
-                    );
+        if !success {
+            // Diagnostic reads are bounded to the prefix; never drain an arbitrary error body.
+            let started = std::time::Instant::now();
+            let prefix_len = content_length.min(4096);
+            while self.buffer.len() < offset + prefix_len && !unsupported_encoding {
+                let remaining =
+                    std::time::Duration::from_millis(250).saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    snapshot.truncated = true;
+                    break;
                 }
-
-                self.content_length = content_length;
-            } else if header.starts_with(TRANSFER_ENCODING_HEADER) {
-                let transfer_encoding = &header[TRANSFER_ENCODING_HEADER.len()..];
-                fail!(
-                    ResponseError,
-                    "connection sent unsupported transfer encoding: {}",
-                    transfer_encoding
-                );
+                on_failure(remaining);
+                if self.fill(readable, offset + prefix_len).is_err() {
+                    snapshot.truncated = true;
+                    break;
+                }
+            }
+            snapshot.truncated |=
+                !has_content_length || content_length > 4096 || unsupported_encoding;
+            fail!(ResponseError, "unexpected HTTP response status");
+        }
+        if unsupported_encoding {
+            snapshot.truncated = true;
+            fail!(ResponseError, "unsupported transfer encoding");
+        }
+        if content_length > MAX_RESPONSE_SIZE - offset {
+            snapshot.truncated = true;
+            fail!(ResponseError, "response body exceeds buffer limit");
+        }
+        while self.buffer.len() < offset + content_length {
+            if let Err(error) = self.fill(readable, offset + content_length) {
+                snapshot.truncated = true;
+                return Err(error);
             }
         }
-
+        self.buffer.truncate(offset + content_length);
         Ok(())
     }
+}
 
-    /// Read the response body into the internal buffer
-    fn read_body(&mut self, readable: &mut dyn Read) -> Result<(), Error> {
-        let body_end =
-            self.content_length + self.body_offset.expect("not ready to read the body yet");
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{self, Cursor};
 
-        while self.pos < body_end {
-            self.fill_buffer(readable)?;
+    struct Fragmented(Cursor<Vec<u8>>);
+    impl Read for Fragmented {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            let limit = bytes.len().min(3);
+            self.0.read(&mut bytes[..limit])
         }
+    }
 
-        Ok(())
+    #[test]
+    fn captures_fragmented_error_headers_and_body() {
+        let mut input = Fragmented(Cursor::new(b"HTTP/1.1 502 Bad Gateway\r\ncontent-type: text/plain\r\ncontent-length: 12\r\nSet-Cookie: secret\r\n\r\nupstream off".to_vec()));
+        let mut snapshot = HttpResponse::default();
+        assert!(Reader::new(&mut input, &mut snapshot, |_| {}).is_err());
+        assert_eq!(snapshot.status, Some(502));
+        assert_eq!(snapshot.body, b"upstream off");
+        assert_eq!(snapshot.headers.len(), 3);
+        assert!(!snapshot.truncated);
+    }
+
+    #[test]
+    fn caps_error_body_and_preserves_success_body_across_reads() {
+        let mut bytes = b"HTTP/1.1 503 Unavailable\r\nContent-Length: 1000000\r\n\r\n".to_vec();
+        bytes.extend(vec![b'x'; 5000]);
+        let mut snapshot = HttpResponse::default();
+        assert!(Reader::new(&mut Cursor::new(bytes), &mut snapshot, |_| {}).is_err());
+        assert_eq!(snapshot.body.len(), 4096);
+        assert!(snapshot.truncated);
+        let mut input = Fragmented(Cursor::new(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabcdef".to_vec(),
+        ));
+        let body = Reader::new(&mut input, &mut snapshot, |_| {})
+            .unwrap()
+            .into_body()
+            .into_vec();
+        assert_eq!(body, b"abcdef");
     }
 }

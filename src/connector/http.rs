@@ -56,3 +56,16 @@ impl Into<Box<dyn Connectable>> for HttpConnector {
         Box::new(self)
     }
 }
+
+/// Bounded snapshot of the most recent HTTP response; never includes a request body.
+#[derive(Clone, Default)]
+pub struct HttpResponse {
+    /// Numeric HTTP status, if a status line was received.
+    pub status: Option<u16>,
+    /// Response headers, limited to 8192 bytes in total.
+    pub headers: Vec<(String, String)>,
+    /// First 4096 bytes of the response body.
+    pub body: Vec<u8>,
+    /// Whether more body bytes exist or the response ended prematurely.
+    pub truncated: bool,
+}

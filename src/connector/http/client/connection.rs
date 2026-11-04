@@ -4,7 +4,6 @@ use std::{
     fmt::Write as FmtWrite,
     io::Write,
     net::{TcpStream, ToSocketAddrs},
-    ops::DerefMut,
     string::String,
     sync::Mutex,
     time::Duration,
@@ -36,6 +35,7 @@ pub struct Connection {
 
     /// Open TCP socket to remote host
     socket: Mutex<TcpStream>,
+    response: Mutex<Option<crate::connector::http::HttpResponse>>,
 }
 
 impl Connection {
@@ -59,7 +59,12 @@ impl Connection {
         Ok(Self {
             host,
             socket: Mutex::new(socket),
+            response: Mutex::new(None),
         })
+    }
+
+    pub(crate) fn take_http_response(&self) -> Option<crate::connector::http::HttpResponse> {
+        self.response.lock().ok()?.take()
     }
 
     /// Make an HTTP POST request to the given path
@@ -84,7 +89,19 @@ impl Connection {
         let mut socket = self.socket.lock().unwrap();
         socket.write_all(&request)?;
 
-        let response_body = response::Reader::new(socket.deref_mut())?.into_body();
-        Ok(response_body)
+        let mut snapshot = crate::connector::http::HttpResponse::default();
+        let timeout = socket.read_timeout()?;
+        let mut diagnostic_read = false;
+        let result = response::Reader::new(&mut &*socket, &mut snapshot, |remaining| {
+            diagnostic_read = true;
+            let _ = socket.set_read_timeout(Some(timeout.unwrap_or(remaining).min(remaining)));
+        });
+        if diagnostic_read {
+            socket.set_read_timeout(timeout)?;
+        }
+        if let Ok(mut last) = self.response.lock() {
+            *last = Some(snapshot);
+        }
+        Ok(result?.into_body())
     }
 }

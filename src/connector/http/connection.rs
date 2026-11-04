@@ -42,6 +42,10 @@ impl HttpConnection {
 }
 
 impl Connection for HttpConnection {
+    fn take_http_response(&self) -> Option<super::HttpResponse> {
+        self.connection.take_http_response()
+    }
+
     /// `POST /connector/api` with a given command message
     fn send_message(
         &self,

@@ -53,9 +53,17 @@ pub struct Connector {
 
     /// Backend connector driver
     driver: Box<dyn Connectable>,
+    #[cfg(feature = "http")]
+    http_response: Arc<Mutex<Option<http::HttpResponse>>>,
 }
 
 impl Connector {
+    /// Take the last HTTP response, including after a transport or device error.
+    #[cfg(feature = "http")]
+    pub fn take_http_response(&self) -> Option<http::HttpResponse> {
+        self.http_response.lock().ok()?.take()
+    }
+
     /// Create a new HTTP connector
     #[cfg(feature = "http")]
     pub fn http(config: &HttpConfig) -> Self {
@@ -87,15 +95,16 @@ impl Connector {
             *connection = Some(self.driver.connect()?);
         }
 
-        connection
-            .as_ref()
-            .unwrap()
-            .send_message(uuid, msg)
-            .map_err(|e| {
-                // In the event of an error, mark this connection as invalid
-                *connection = None;
-                e
-            })
+        let result = connection.as_ref().unwrap().send_message(uuid, msg);
+        #[cfg(feature = "http")]
+        if let Ok(mut snapshot) = self.http_response.lock() {
+            *snapshot = connection.as_ref().unwrap().take_http_response();
+        }
+        result.map_err(|e| {
+            // In the event of an error, mark this connection as invalid
+            *connection = None;
+            e
+        })
     }
 }
 
@@ -104,6 +113,8 @@ impl Clone for Connector {
         Connector {
             connection: self.connection.clone(),
             driver: self.driver.box_clone(),
+            #[cfg(feature = "http")]
+            http_response: self.http_response.clone(),
         }
     }
 }
@@ -113,6 +124,8 @@ impl From<Box<dyn Connectable>> for Connector {
         Connector {
             connection: Arc::new(Mutex::new(None)),
             driver,
+            #[cfg(feature = "http")]
+            http_response: Arc::new(Mutex::new(None)),
         }
     }
 }
