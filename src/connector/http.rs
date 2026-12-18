@@ -47,7 +47,7 @@ impl Connectable for HttpConnector {
 
     /// Open a connection to `yubihsm-connector`
     fn connect(&self) -> Result<Box<dyn Connection>, connector::Error> {
-        Ok(Box::new(HttpConnection::open(&self.0)?))
+        Ok(Box::new(HttpConnection::new(&self.0)))
     }
 }
 

@@ -12,55 +12,39 @@ use std::{
 
 use super::{error::Error, path::PathBuf, request, response, HTTP_VERSION, USER_AGENT};
 
-/// Default timeout in milliseconds (20 seconds)
-const DEFAULT_TIMEOUT_MS: u64 = 20000;
-
-/// Options when building a `Connection`
-pub struct ConnectionOptions {
-    timeout: Duration,
-}
-
-impl Default for ConnectionOptions {
-    fn default() -> Self {
-        Self {
-            timeout: Duration::from_millis(DEFAULT_TIMEOUT_MS),
-        }
-    }
-}
-
-/// HTTP connection to a remote host
+/// HTTP client for a remote host
 pub struct Connection {
     /// Host header to send in HTTP requests
     host: String,
 
-    /// Open TCP socket to remote host
-    socket: Mutex<TcpStream>,
+    /// Timeout for each new socket
+    timeout: Duration,
     response: Mutex<Option<crate::connector::http::HttpResponse>>,
 }
 
 impl Connection {
-    /// Create a new connection to an HTTP server
-    pub fn open(addr: &str, port: u16, opts: &ConnectionOptions) -> Result<Self, Error> {
-        let host = format!("{addr}:{port}");
+    /// Create a client for an HTTP server
+    pub fn new(addr: &str, port: u16, timeout: Duration) -> Self {
+        Self {
+            host: format!("{addr}:{port}"),
+            timeout,
+            response: Mutex::new(None),
+        }
+    }
 
-        let socketaddr = &host.to_socket_addrs()?.next().ok_or_else(|| {
+    fn connect(&self) -> Result<TcpStream, Error> {
+        let socketaddr = &self.host.to_socket_addrs()?.next().ok_or_else(|| {
             err!(
                 AddrInvalid,
                 "couldn't resolve DNS for {}",
-                host.split(':').next().unwrap()
+                self.host.split(':').next().unwrap()
             )
         })?;
 
-        // TODO: better timeout handling?
-        let socket = TcpStream::connect_timeout(socketaddr, opts.timeout)?;
-        socket.set_read_timeout(Some(opts.timeout))?;
-        socket.set_write_timeout(Some(opts.timeout))?;
-
-        Ok(Self {
-            host,
-            socket: Mutex::new(socket),
-            response: Mutex::new(None),
-        })
+        let socket = TcpStream::connect_timeout(socketaddr, self.timeout)?;
+        socket.set_read_timeout(Some(self.timeout))?;
+        socket.set_write_timeout(Some(self.timeout))?;
+        Ok(socket)
     }
 
     pub(crate) fn take_http_response(&self) -> Option<crate::connector::http::HttpResponse> {
@@ -79,6 +63,7 @@ impl Connection {
         writeln!(headers, "POST {path} {HTTP_VERSION}\r")?;
         writeln!(headers, "Host: {}\r", self.host)?;
         writeln!(headers, "User-Agent: {USER_AGENT}\r")?;
+        writeln!(headers, "Connection: close\r")?;
         writeln!(headers, "Content-Length: {}\r", body.0.len())?;
         writeln!(headers, "\r")?;
 
@@ -86,22 +71,18 @@ impl Connection {
         let mut request: Vec<u8> = headers.into();
         request.extend_from_slice(body.0.as_slice());
 
-        let mut socket = self.socket.lock().unwrap();
+        // The connector can close idle HTTP connections without notice. HSM sessions are
+        // independent of TCP sockets, so send each command over a fresh connection.
+        let mut last = self.response.lock().unwrap();
+        *last = None;
+        let mut socket = self.connect()?;
         socket.write_all(&request)?;
 
         let mut snapshot = crate::connector::http::HttpResponse::default();
-        let timeout = socket.read_timeout()?;
-        let mut diagnostic_read = false;
-        let result = response::Reader::new(&mut &*socket, &mut snapshot, |remaining| {
-            diagnostic_read = true;
-            let _ = socket.set_read_timeout(Some(timeout.unwrap_or(remaining).min(remaining)));
+        let result = response::Reader::new(&mut &socket, &mut snapshot, |remaining| {
+            let _ = socket.set_read_timeout(Some(self.timeout.min(remaining)));
         });
-        if diagnostic_read {
-            socket.set_read_timeout(timeout)?;
-        }
-        if let Ok(mut last) = self.response.lock() {
-            *last = Some(snapshot);
-        }
+        *last = Some(snapshot);
         Ok(result?.into_body())
     }
 }
