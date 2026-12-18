@@ -1,4 +1,4 @@
-//! Persistent HTTP connection to `yubihsm-connector`
+//! HTTP transport to `yubihsm-connector`
 
 use super::{client, config::HttpConfig};
 use crate::connector::{self, Connection};
@@ -19,11 +19,11 @@ pub struct HttpConnection {
 }
 
 impl HttpConnection {
-    /// Open a connection to a `yubihsm-connector` service
-    pub(crate) fn open(config: &HttpConfig) -> Result<Self, connector::Error> {
-        let connection = client::Connection::open(&config.addr, config.port, &Default::default())?;
+    /// Create a client for a `yubihsm-connector` service
+    pub(crate) fn new(config: &HttpConfig) -> Self {
+        let connection = client::Connection::new(&config.addr, config.port, &Default::default());
 
-        Ok(HttpConnection { connection })
+        HttpConnection { connection }
     }
 
     /// Make an HTTP POST request to a `yubihsm-connector` service
@@ -54,5 +54,109 @@ impl Connection for HttpConnection {
     ) -> Result<connector::Message, connector::Error> {
         self.post("/connector/api", uuid, cmd.as_ref())
             .map(Into::into)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connector::Connector;
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::{TcpListener, TcpStream},
+        sync::mpsc,
+        thread,
+        time::Duration,
+    };
+
+    fn read_command(socket: &TcpStream) -> Vec<u8> {
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        let mut connection_close = false;
+        let mut content_length = None;
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            connection_close |= line.eq_ignore_ascii_case("Connection: close\r\n");
+            if let Some(length) = line.strip_prefix("Content-Length: ") {
+                content_length = Some(length.trim().parse::<usize>().unwrap());
+            }
+        }
+        assert!(connection_close);
+        let mut command = vec![0; content_length.unwrap()];
+        reader.read_exact(&mut command).unwrap();
+        command
+    }
+
+    #[test]
+    fn sends_next_command_after_server_closes_previous_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (closed, first_closed) = mpsc::channel();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().unwrap();
+                assert_eq!(read_command(&socket), [0x06, 0, 0]);
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n\x86\0\0")
+                    .unwrap();
+                drop(socket);
+                let _ = closed.send(());
+            }
+        });
+        let connector = Connector::http(&HttpConfig {
+            addr: "127.0.0.1".into(),
+            port,
+            timeout_ms: 2000,
+        });
+        let send = || connector.send_message(Uuid::default(), vec![0x06, 0, 0].into());
+        assert_eq!(send().unwrap().as_ref(), &[0x86, 0, 0]);
+        first_closed.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(send().unwrap().as_ref(), &[0x86, 0, 0]);
+        server.join().unwrap();
+    }
+
+    #[cfg(all(feature = "mockhsm", feature = "passwords"))]
+    #[test]
+    fn retains_authenticated_session_across_separate_http_connections() {
+        use crate::{Client, Credentials};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let hsm = Connector::mockhsm();
+            // CreateSession, AuthenticateSession and two encrypted Echo commands.
+            for expected in [0x03, 0x04, 0x05, 0x05] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let command = read_command(&socket);
+                assert_eq!(command[0], expected);
+                let response = hsm.send_message(Uuid::default(), command.into()).unwrap();
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                    response.as_ref().len()
+                )
+                .unwrap();
+                socket.write_all(response.as_ref()).unwrap();
+            }
+        });
+        let connector = Connector::http(&HttpConfig {
+            addr: "127.0.0.1".into(),
+            port,
+            timeout_ms: 2000,
+        });
+        let client =
+            Client::open(connector, Credentials::from_password(1, b"password"), false).unwrap();
+        let session_id = client.session().unwrap().id();
+        assert!(client.ping().is_ok());
+        assert!(client.ping().is_ok());
+        assert_eq!(client.session().unwrap().id(), session_id);
+        server.join().unwrap();
     }
 }
