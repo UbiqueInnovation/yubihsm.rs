@@ -12,22 +12,6 @@ use std::{
 
 use super::{error::Error, path::PathBuf, request, response, HTTP_VERSION, USER_AGENT};
 
-/// Default timeout in milliseconds (20 seconds)
-const DEFAULT_TIMEOUT_MS: u64 = 20000;
-
-/// Options when building a `Connection`
-pub struct ConnectionOptions {
-    timeout: Duration,
-}
-
-impl Default for ConnectionOptions {
-    fn default() -> Self {
-        Self {
-            timeout: Duration::from_millis(DEFAULT_TIMEOUT_MS),
-        }
-    }
-}
-
 /// HTTP client for a remote host
 pub struct Connection {
     /// Host header to send in HTTP requests
@@ -40,10 +24,10 @@ pub struct Connection {
 
 impl Connection {
     /// Create a client for an HTTP server
-    pub fn new(addr: &str, port: u16, opts: &ConnectionOptions) -> Self {
+    pub fn new(addr: &str, port: u16, timeout: Duration) -> Self {
         Self {
             host: format!("{addr}:{port}"),
-            timeout: opts.timeout,
+            timeout,
             response: Mutex::new(None),
         }
     }

@@ -10,7 +10,8 @@ buffer. Cryptographic commands and session handling are unchanged.
 
 Each HTTP command opens a fresh TCP connection and sends `Connection: close`. This avoids
 reusing a socket closed by the connector's idle timeout while preserving the authenticated HSM
-session across commands.
+session across commands. Each socket uses `HttpConfig.timeout_ms` for connection establishment,
+reads, and writes.
 
 Snapshots may contain sensitive data. The caller must apply redaction and decide when to log them.
 The Heidi bridge logs redacted diagnostics only after failed operations and discards successful

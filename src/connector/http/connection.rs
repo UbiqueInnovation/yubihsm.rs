@@ -2,6 +2,7 @@
 
 use super::{client, config::HttpConfig};
 use crate::connector::{self, Connection};
+use std::time::Duration;
 use uuid::Uuid;
 
 /// Connection to YubiHSM via HTTP requests to `yubihsm-connector`.
@@ -21,7 +22,11 @@ pub struct HttpConnection {
 impl HttpConnection {
     /// Create a client for a `yubihsm-connector` service
     pub(crate) fn new(config: &HttpConfig) -> Self {
-        let connection = client::Connection::new(&config.addr, config.port, &Default::default());
+        let connection = client::Connection::new(
+            &config.addr,
+            config.port,
+            Duration::from_millis(config.timeout_ms),
+        );
 
         HttpConnection { connection }
     }
@@ -119,6 +124,29 @@ mod tests {
         assert_eq!(send().unwrap().as_ref(), &[0x86, 0, 0]);
         first_closed.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(send().unwrap().as_ref(), &[0x86, 0, 0]);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn configured_http_timeout_applies_to_response_reads() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            assert_eq!(read_command(&socket), [0x06, 0, 0]);
+            thread::sleep(Duration::from_millis(800));
+            // The client should already have timed out and closed its socket.
+            let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n\x86\0\0");
+        });
+        let connector = Connector::http(&HttpConfig {
+            addr: "127.0.0.1".into(),
+            port,
+            timeout_ms: 100,
+        });
+        let started = std::time::Instant::now();
+        let result = connector.send_message(Uuid::default(), vec![0x06, 0, 0].into());
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_millis(600));
         server.join().unwrap();
     }
 
